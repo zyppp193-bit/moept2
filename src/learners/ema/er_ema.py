@@ -12,6 +12,7 @@ import torch.cuda.amp as amp
 import random
 import wandb
 import matplotlib.pyplot as plt
+import timm
 
 from copy import deepcopy
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -43,8 +44,13 @@ class ER_EMALearner(ERLearner):
             alpha_kd=self.params.alpha_kd
         )
 
+        self.moe_beta = self.params.moe_beta
+        self.top_k = max(1, self.params.top_k)
+        self.vit_mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
+        self.vit_std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+
         self.classes_seen_so_far = torch.LongTensor(size=(0,)).to(device)
-        
+
         self.ema_models = {}
         self.ema_alphas = {}
         if self.params.alpha_min is None or self.params.alpha_max is None:
@@ -63,17 +69,54 @@ class ER_EMALearner(ERLearner):
             for i in range(self.params.n_teacher):
                 self.ema_models[i] = deepcopy(self.model)
                 self.ema_alphas[i] = 10**(
-                    np.log10(self.params.alpha_min) + 
+                    np.log10(self.params.alpha_min) +
                     (np.log10(self.params.alpha_max) - np.log10(self.params.alpha_min))*i/(max(1,self.params.n_teacher - 1))
                     )
         print(self.ema_alphas)
 
+        self.teacher_indices = sorted(self.ema_models.keys())
+        self.vit_teacher = timm.create_model(
+            self.params.vit_teacher_model,
+            pretrained=True,
+            num_classes=self.params.n_classes
+        ).to(device)
+        self.vit_teacher.eval()
+        for param in self.vit_teacher.parameters():
+            param.requires_grad = False
+
+        vit_feature_dim = getattr(self.vit_teacher, 'num_features', None)
+        if vit_feature_dim is None:
+            vit_feature_dim = getattr(self.vit_teacher, 'embed_dim', None)
+        if vit_feature_dim is None:
+            raise ValueError("Unable to infer ViT feature dimension for gating.")
+        self.gating_head = nn.Linear(vit_feature_dim, len(self.teacher_indices)).to(device)
+
         self.update_ema(init=True)
-        
+
+        # refresh optimizer so the gating head is trained alongside the student
+        self.optim = self.load_optim()
+
         self.previous_model = None
         if self.params.measure_drift >= 0:
             self.drift = []
             self.previous_model = None
+
+    def load_optim(self):
+        params = list(self.model.parameters())
+        if hasattr(self, 'gating_head'):
+            params += list(self.gating_head.parameters())
+        if self.params.optim == 'Adam':
+            optimizer = torch.optim.Adam(params, lr=self.params.learning_rate, weight_decay=self.params.weight_decay)
+        elif self.params.optim == 'SGD':
+            optimizer = torch.optim.SGD(
+                params,
+                lr=self.params.learning_rate,
+                momentum=self.params.momentum,
+                weight_decay=self.params.weight_decay
+            )
+        else:
+            raise Warning('Invalid optimizer selected.')
+        return optimizer
             
     # @profile
     def train(self, dataloader, **kwargs):
@@ -102,15 +145,23 @@ class ER_EMALearner(ERLearner):
                         # logits
                         logits_stu = self.model.logits(combined_aug)
                         logits_stu_raw = self.model.logits(combined_x)
-                        
-                        loss_dist = 0
-                        for teacher in self.ema_models.values():
-                            logits_tea = teacher.logits(combined_aug)
-                            if self.params.no_aug:
-                                loss_dist += (self.wkdloss(logits_tea.detach(), logits_stu))
-                            else:
-                                loss_dist += (self.wkdloss(logits_tea.detach(), logits_stu) + self.wkdloss(logits_tea.detach(), logits_stu_raw))/2
-                        loss_dist = loss_dist / len(self.ema_models)
+
+                        moe_logits_aug, moe_logits_raw, active_teachers = self.compute_moe_logits(
+                            combined_aug,
+                            combined_x
+                        )
+                        vit_logits = self._vit_teacher_logits(combined_x)
+
+                        combined_teacher_aug = self.moe_beta * vit_logits + (1 - self.moe_beta) * moe_logits_aug
+                        combined_teacher_raw = self.moe_beta * vit_logits + (1 - self.moe_beta) * moe_logits_raw
+
+                        if self.params.no_aug:
+                            loss_dist = self.wkdloss(combined_teacher_aug.detach(), logits_stu)
+                        else:
+                            loss_dist = (
+                                self.wkdloss(combined_teacher_aug.detach(), logits_stu) +
+                                self.wkdloss(combined_teacher_raw.detach(), logits_stu_raw)
+                            ) / 2
                         
                         loss_ce = self.criterion(logits_stu, combined_y.long())
                         loss = self.params.kd_lambda*loss_dist + loss_ce
@@ -124,7 +175,7 @@ class ER_EMALearner(ERLearner):
                             scaler.scale(loss).backward()
                             scaler.step(self.optim)
                             scaler.update()
-                        self.update_ema()
+                        self.update_ema(active_indices=active_teachers)
                         if self.params.annealing:
                             self.scheduler.step()
                         self.optim.zero_grad()
@@ -151,12 +202,15 @@ class ER_EMALearner(ERLearner):
     def train_uni(self, dataloader, **kwargs):
         raise NotImplementedError
 
-    def update_ema(self, init=False):
+    def update_ema(self, init=False, active_indices=None):
         """
         Update the Exponential Moving Average (EMA) of the group of pytorch models
         """
-        for i, ema_model in enumerate(self.ema_models.values()):
-            alpha = self.ema_alphas[i]
+        active_set = set(active_indices) if active_indices is not None else None
+        for teacher_idx, ema_model in self.ema_models.items():
+            if active_set is not None and teacher_idx not in active_set:
+                continue
+            alpha = self.ema_alphas[teacher_idx]
             for param, ema_param in zip(self.model.parameters(), ema_model.parameters()):
                 p = deepcopy(param.data.detach())
                 
@@ -164,6 +218,66 @@ class ER_EMALearner(ERLearner):
                     ema_param.data.mul_(0).add_(p * alpha / (1 - alpha ** max(1, self.stream_idx // (self.params.batch_size * self.params.ema_correction_step))))
                 else:
                     ema_param.data.mul_(1 - alpha).add_(p * alpha / (1 - alpha ** max(1, self.stream_idx // (self.params.batch_size * self.params.ema_correction_step))))
+
+    def _prepare_vit_inputs(self, images):
+        resized = F.interpolate(
+            images.float(),
+            size=(self.params.vit_image_size, self.params.vit_image_size),
+            mode="bilinear",
+            align_corners=False,
+        )
+        return (resized - self.vit_mean) / self.vit_std
+
+    def _extract_vit_features(self, images):
+        vit_features = self.vit_teacher.forward_features(images)
+        if isinstance(vit_features, dict):
+            if 'cls_token' in vit_features:
+                tokens = vit_features['cls_token']
+            elif 'x_norm_cl' in vit_features:
+                tokens = vit_features['x_norm_cl']
+            else:
+                tokens = vit_features.get('x', None)
+                if tokens is None:
+                    tokens = list(vit_features.values())[0]
+        else:
+            tokens = vit_features
+        if tokens.dim() > 2:
+            tokens = tokens[:, 0]
+        return tokens
+
+    def _vit_teacher_logits(self, images):
+        vit_ready = self._prepare_vit_inputs(images)
+        return self.vit_teacher(vit_ready)
+
+    def compute_moe_logits(self, combined_aug, combined_x):
+        teacher_logits_aug = []
+        teacher_logits_raw = []
+        for idx in self.teacher_indices:
+            teacher = self.ema_models[idx]
+            teacher_logits_aug.append(teacher.logits(combined_aug).unsqueeze(1))
+            teacher_logits_raw.append(teacher.logits(combined_x).unsqueeze(1))
+
+        stacked_aug = torch.cat(teacher_logits_aug, dim=1)
+        stacked_raw = torch.cat(teacher_logits_raw, dim=1)
+
+        vit_ready = self._prepare_vit_inputs(combined_x)
+        with torch.no_grad():
+            gate_features = self._extract_vit_features(vit_ready).detach()
+
+        routing_logits = self.gating_head(gate_features)
+        routing_weights = torch.softmax(routing_logits, dim=-1)
+        k = min(self.top_k, routing_weights.size(1))
+        topk_values, topk_indices = torch.topk(routing_weights, k=k, dim=-1)
+
+        sparse_weights = torch.zeros_like(routing_weights)
+        sparse_weights.scatter_(1, topk_indices, topk_values)
+        sparse_weights = sparse_weights / (sparse_weights.sum(dim=1, keepdim=True) + 1e-6)
+
+        moe_logits_aug = torch.sum(stacked_aug * sparse_weights.unsqueeze(-1), dim=1)
+        moe_logits_raw = torch.sum(stacked_raw * sparse_weights.unsqueeze(-1), dim=1)
+
+        active_teachers = topk_indices.unique().tolist()
+        return moe_logits_aug, moe_logits_raw, active_teachers
 
     def encode(self, dataloader, model_tag=0, nbatches=-1, **kwargs):
         self.init_agg_model()

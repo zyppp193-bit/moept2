@@ -220,7 +220,11 @@ class Parser:
         # MMKD with a better alpha search
         parser.add_argument('--alpha-min', type=float, default=0.01)
         parser.add_argument('--alpha-max', type=float, default=0.01)
-        parser.add_argument('--n-teacher', type=int, default=1)
+        parser.add_argument('--n-teacher', type=int, default=4)
+        parser.add_argument('--top-k', type=int, default=1)
+        parser.add_argument('--moe-beta', type=float, default=0.5)
+        parser.add_argument('--vit-teacher-model', type=str, default='vit_base_patch16_224_in21k')
+        parser.add_argument('--vit-image-size', type=int, default=224)
         # SDP params
         parser.add_argument('--sdp-mu', type=int, default=100)
         parser.add_argument('--sdp-c2', type=float, default=0.75)
